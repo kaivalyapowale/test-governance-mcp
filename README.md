@@ -142,12 +142,25 @@ MCP_SESSION_SECRET=$(openssl rand -hex 32) \
 npm start
 ```
 
-**Auth flow:**
+**Auth flow (browser — cookie-based):**
 1. User visits `GET /auth/login` → redirected to Okta sign-in page
 2. After login, Okta redirects to `GET /auth/callback` → session cookie is set
 3. All subsequent `POST /mcp` requests use the user's own access token
 4. `GET /auth/status` — check if authenticated
 5. `POST /auth/logout` — end session
+
+**Auth flow (CLI / non-browser — Bearer token):**
+
+For non-browser MCP clients (Claude Code CLI, MCP Inspector, custom scripts), you can pass a user's Okta access token directly via the `Authorization` header instead of using cookies:
+
+```bash
+curl -X POST http://localhost:3000/mcp \
+  -H "Authorization: Bearer <user's Okta access token>" \
+  -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","method":"tools/call","params":{"name":"okta_my_profile","arguments":{}},"id":1}'
+```
+
+The server validates the token against Okta (`GET /api/v1/users/me`), extracts the user identity, and runs the tool as that user. This is stateless — no session is stored. Bearer tokens take priority over cookies if both are present.
 
 **Okta app setup:** Create a **SPA** or **Native** application in Okta Admin (Applications > Create App Integration). Set the Sign-in redirect URI to match `OKTA_DELEGATED_REDIRECT_URI`. Enable Authorization Code grant type with PKCE. No client secret is needed.
 

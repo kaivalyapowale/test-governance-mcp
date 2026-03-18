@@ -24,7 +24,7 @@ interface CacheEntry {
 }
 
 export class OktaApiClient {
-  private tokenManager: TokenManager;
+  private tokenManager: TokenManager | null;
   private orgUrl: string;
   private cache: LRUCache<string, CacheEntry>;
   private rateLimits: Map<string, { remaining: number; limit: number }> = new Map();
@@ -36,7 +36,7 @@ export class OktaApiClient {
 
   constructor(private config: ServerConfig) {
     this.orgUrl = config.orgUrl.replace(/\/+$/, '');
-    this.tokenManager = new TokenManager(config.auth, this.orgUrl);
+    this.tokenManager = config.auth ? new TokenManager(config.auth, this.orgUrl) : null;
     this.cache = new LRUCache<string, CacheEntry>({
       max: config.cache.maxEntries,
     });
@@ -173,7 +173,12 @@ export class OktaApiClient {
       }
     }
 
-    const authHeaders = options?.authHeaders ?? (await this.tokenManager.getAuthHeaders());
+    if (!options?.authHeaders && !this.tokenManager) {
+      throw new Error(
+        'No auth available. In delegated mode, use getAs/postAs/putAs/deleteAs with a user token.',
+      );
+    }
+    const authHeaders = options?.authHeaders ?? (await this.tokenManager!.getAuthHeaders());
     const headers: Record<string, string> = {
       ...authHeaders,
       Accept: 'application/json',

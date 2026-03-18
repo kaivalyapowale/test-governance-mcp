@@ -25,7 +25,7 @@ export type AuthConfig = z.infer<typeof AuthConfig>;
 export const ServerConfig = z
   .object({
     orgUrl: z.string().url(),
-    auth: AuthConfig,
+    auth: AuthConfig.optional(),
     deploymentMode: DeploymentMode.default('read-only'),
     rateLimit: z
       .object({
@@ -55,6 +55,15 @@ export const ServerConfig = z
   })
   .refine(
     (cfg) =>
+      cfg.deploymentMode === 'delegated' || cfg.auth != null,
+    {
+      message:
+        'auth (OKTA_API_TOKEN or OKTA_CLIENT_ID + OKTA_PRIVATE_KEY_PATH) is required for non-delegated modes',
+      path: ['auth'],
+    },
+  )
+  .refine(
+    (cfg) =>
       cfg.deploymentMode === 'read-only' ||
       cfg.deploymentMode === 'delegated' ||
       (cfg.clientSecret != null && cfg.clientSecret.length > 0),
@@ -81,7 +90,7 @@ export type ServerConfig = z.infer<typeof ServerConfig>;
 export function loadConfigFromEnv(): ServerConfig {
   const env = process.env;
 
-  let auth: z.input<typeof AuthConfig>;
+  let auth: z.input<typeof AuthConfig> | undefined;
   if (env.OKTA_API_TOKEN) {
     auth = { method: 'ssws' as const, token: env.OKTA_API_TOKEN };
   } else if (env.OKTA_CLIENT_ID && env.OKTA_PRIVATE_KEY_PATH) {
@@ -91,7 +100,7 @@ export function loadConfigFromEnv(): ServerConfig {
       privateKeyPath: env.OKTA_PRIVATE_KEY_PATH,
       scopes: env.OKTA_SCOPES ? env.OKTA_SCOPES.split(',').map((s) => s.trim()) : undefined,
     };
-  } else {
+  } else if (env.MCP_DEPLOYMENT_MODE !== 'delegated') {
     throw new Error(
       'Authentication not configured. Set OKTA_API_TOKEN or OKTA_CLIENT_ID + OKTA_PRIVATE_KEY_PATH.',
     );

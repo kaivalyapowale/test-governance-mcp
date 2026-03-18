@@ -38,7 +38,7 @@ import { getAuditTools } from './tools/audit-log.js';
 
 // Session management for delegated mode
 import { SessionManager } from './auth/session-manager.js';
-import { sessionStore } from './auth/session-context.js';
+import { sessionStore, type SessionContext } from './auth/session-context.js';
 
 async function main() {
   // 1. Load config
@@ -240,6 +240,20 @@ async function main() {
         }
 
         if (pathname === '/auth/status') {
+          // Check Bearer token first
+          const authHeader = req.headers.authorization;
+          if (authHeader?.startsWith('Bearer ')) {
+            try {
+              const ctx = await sessionManager.validateBearerToken(authHeader.slice(7));
+              res.writeHead(200, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({ authenticated: true, userId: ctx.userId, userLogin: ctx.userLogin }));
+            } catch {
+              res.writeHead(200, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({ authenticated: false }));
+            }
+            return;
+          }
+          // Fall back to cookie
           const cookie = parseCookie(req, 'mcp_session');
           const sessionId = cookie ? sessionManager.verifyCookie(cookie) : null;
           const authenticated = sessionId ? sessionManager.isAuthenticated(sessionId) : false;
@@ -265,19 +279,45 @@ async function main() {
       if (pathname === '/mcp') {
         // In delegated mode, require a valid session and inject it into AsyncLocalStorage
         if (sessionManager) {
-          const cookie = parseCookie(req, 'mcp_session');
-          const sessionId = cookie ? sessionManager.verifyCookie(cookie) : null;
-          if (!sessionId) {
-            res.writeHead(401, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ error: 'Not authenticated. Visit /auth/login to sign in.' }));
-            return;
+          let ctx: SessionContext | null = null;
+
+          // Strategy 1: Bearer token (for CLI, scripts, non-browser MCP clients)
+          const authHeader = req.headers.authorization;
+          if (authHeader?.startsWith('Bearer ')) {
+            try {
+              ctx = await sessionManager.validateBearerToken(authHeader.slice(7));
+            } catch {
+              res.writeHead(401, {
+                'Content-Type': 'application/json',
+                'WWW-Authenticate': 'Bearer error="invalid_token"',
+              });
+              res.end(JSON.stringify({ error: 'Invalid or expired token.' }));
+              return;
+            }
           }
-          const ctx = await sessionManager.getSessionContext(sessionId);
+
+          // Strategy 2: Fall back to session cookie (for browser integrations)
           if (!ctx) {
-            res.writeHead(401, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ error: 'Session expired. Visit /auth/login to sign in again.' }));
-            return;
+            const cookie = parseCookie(req, 'mcp_session');
+            const sessionId = cookie ? sessionManager.verifyCookie(cookie) : null;
+            if (!sessionId) {
+              res.writeHead(401, { 'Content-Type': 'application/json' });
+              res.end(
+                JSON.stringify({
+                  error:
+                    'Not authenticated. Send Authorization: Bearer <token> or visit /auth/login.',
+                }),
+              );
+              return;
+            }
+            ctx = await sessionManager.getSessionContext(sessionId);
+            if (!ctx) {
+              res.writeHead(401, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({ error: 'Session expired. Visit /auth/login to sign in again.' }));
+              return;
+            }
           }
+
           // Run MCP handler within session context so delegated tools can access it
           await sessionStore.run(ctx, () => httpTransport.handleRequest(req, res));
         } else {

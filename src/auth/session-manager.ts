@@ -1,4 +1,4 @@
-import { randomBytes, createHmac } from 'node:crypto';
+import { randomBytes, createHash, createHmac } from 'node:crypto';
 import type { ServerConfig } from '../config.js';
 import type { SessionContext } from './session-context.js';
 
@@ -43,7 +43,7 @@ export class SessionManager {
   startAuthFlow(): { redirectUrl: string; state: string; codeVerifier: string } {
     const state = randomBytes(32).toString('hex');
     const codeVerifier = randomBytes(32).toString('base64url');
-    const codeChallenge = createHmac('sha256', codeVerifier).digest('base64url');
+    const codeChallenge = createHash('sha256').update(codeVerifier).digest('base64url');
 
     this.pendingFlows.set(state, { codeVerifier, createdAt: Date.now() });
 
@@ -141,6 +141,16 @@ export class SessionManager {
 
   destroySession(sessionId: string): void {
     this.sessions.delete(sessionId);
+  }
+
+  async validateBearerToken(token: string): Promise<SessionContext> {
+    const { userId, login } = await this.fetchUserInfo(token);
+    return {
+      sessionId: `bearer:${userId}`,
+      userId,
+      userLogin: login,
+      accessToken: token,
+    };
   }
 
   signCookie(sessionId: string): string {
