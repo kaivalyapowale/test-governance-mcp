@@ -1,0 +1,29 @@
+node_modules/
+dist/
+
+# Environment and secrets
+.env
+.env.local
+.env.*.local
+
+# SQLite state database
+data/*.db
+data/*.db-wal
+data/*.db-shm
+
+# Private keys
+*.pem
+*.key
+*.p12
+*.pfx
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/
+.idea/
+
+# Claude Code local settings
+.claude/
