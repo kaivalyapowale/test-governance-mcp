@@ -4,18 +4,19 @@
 
 A [Model Context Protocol](https://modelcontextprotocol.io) (MCP) server that provides AI assistants with secure, structured access to [Okta Identity Governance](https://www.okta.com/products/identity-governance/) (OIG) APIs.
 
-Built with TypeScript on Node.js, this server exposes 19 tools that let LLMs query users, groups, apps, entitlements, access requests, certification campaigns, and more — with built-in safety controls for write operations.
+Built with TypeScript on Node.js, this server exposes 28 tools (19 admin + 9 end-user) that let LLMs query users, groups, apps, entitlements, access requests, certification campaigns, and more — with built-in safety controls for write operations.
 
 ## Features
 
-- **19 tools** covering Okta core APIs and OIG governance APIs
-- **Three deployment modes** — `read-only`, `governance-admin`, `full-admin` — controlling which actions are exposed
-- **Confirmation protocol** — write/destructive actions require a two-step confirmation with HMAC-signed tokens
+- **28 tools** — 19 admin tools for Okta core + OIG governance APIs, plus 9 end-user tools for delegated mode
+- **Four deployment modes** — `read-only`, `governance-admin`, `full-admin` for admin use; `delegated` for end-user access via their own Okta login
+- **End-user authentication** — OAuth2 Authorization Code + PKCE flow lets users sign in with their own Okta credentials; the AI agent acts within their permissions
+- **Confirmation protocol** — write/destructive actions in admin modes require a two-step confirmation with HMAC-signed tokens
 - **Intelligent rate limiting** — tracks Okta's per-endpoint rate limits and backs off proactively
-- **Response caching** — LRU cache reduces redundant API calls
+- **Response caching** — LRU cache reduces redundant API calls (disabled in delegated mode to prevent cross-user data leaks)
 - **Full audit trail** — every tool invocation logged to stderr; mutations logged to SQLite
-- **Two transports** — stdio (for Claude Desktop, CLI tools) or HTTP (for web integrations)
-- **Auto-detection** — probes your Okta org at startup to determine if OIG is enabled
+- **Two transports** — stdio (for Claude Desktop, CLI tools) or HTTP (for web integrations and delegated mode)
+- **Auto-detection** — probes your Okta org at startup to determine if OIG is enabled (admin modes)
 
 ## Prerequisites
 
@@ -177,6 +178,102 @@ In delegated mode:
 - No confirmation tokens are needed — the user IS the actor
 - Admin tools are completely hidden; only end-user tools are available
 
+## Integrating with AI Agents (Delegated Mode)
+
+Delegated mode is designed for building AI-powered end-user experiences — chatbots, help desk agents, or self-service portals where users interact with an AI assistant to manage their own access.
+
+### Architecture
+
+```
+┌─────────────────────────────────────────────────────────┐
+│  End User's Browser / App                               │
+│                                                         │
+│  ┌──────────────┐     ┌──────────────────────────────┐  │
+│  │  Chat UI /   │────▶│  AI Agent Backend             │  │
+│  │  Frontend    │◀────│  (Claude, GPT, custom LLM)    │  │
+│  └──────────────┘     └──────────┬───────────────────┘  │
+│                                  │ MCP JSON-RPC          │
+│                                  ▼                       │
+│                       ┌──────────────────────────────┐  │
+│                       │  This MCP Server             │  │
+│                       │  (delegated mode, HTTP)      │  │
+│                       │                              │  │
+│                       │  /auth/login  → Okta SSO     │  │
+│                       │  /auth/callback ← token      │  │
+│                       │  /mcp ← tools (user context) │  │
+│                       └──────────┬───────────────────┘  │
+│                                  │ Bearer {user token}   │
+│                                  ▼                       │
+│                       ┌──────────────────────────────┐  │
+│                       │  Okta APIs                   │  │
+│                       │  (scoped to user's perms)    │  │
+│                       └──────────────────────────────┘  │
+└─────────────────────────────────────────────────────────┘
+```
+
+### How it works
+
+1. **User opens your app** — the frontend checks `GET /auth/status`. If not authenticated, it redirects the user to `GET /auth/login`.
+2. **User signs in via Okta** — standard Okta login page (SSO, MFA, etc.). After authentication, Okta redirects back to `/auth/callback`, which sets a session cookie.
+3. **AI agent calls tools** — the agent backend sends MCP JSON-RPC requests to `POST /mcp`. The session cookie is included automatically. Every tool call runs under the user's own identity.
+4. **User asks questions naturally** — e.g., *"What apps do I have access to?"*, *"Request access to Salesforce"*, *"Do I have any pending reviews?"*. The AI agent translates these into the appropriate tool calls.
+
+### What the AI agent can do for the user
+
+| User intent | Tool used | What happens |
+|---|---|---|
+| "What's my access?" | `iga_my_access` | Returns user's groups, apps, and active grants in one call |
+| "Show me my groups" | `okta_my_groups` | Lists groups the user belongs to |
+| "What can I request access to?" | `iga_catalog_browse` | Browses the access catalog scoped to the user |
+| "Request access to Salesforce Admin role" | `iga_request_access` | Submits an access request with the user as requester |
+| "What's the status of my requests?" | `iga_my_requests` | Lists the user's access requests with status |
+| "Do I have any reviews to complete?" | `iga_my_pending_reviews` | Lists pending certification items assigned to the user |
+| "Approve the review for Jane's access" | `iga_submit_review_decision` | Submits APPROVE/REVOKE on a review item |
+
+### Key behaviors in delegated mode
+
+- **No userId parameter** — the user's identity is injected automatically from their session. They cannot query other users' data.
+- **No confirmation tokens** — unlike admin modes, delegated tools execute directly because the authenticated user IS the actor making the request.
+- **Okta enforces permissions** — if the user doesn't have permission for an action, Okta returns 403. The server doesn't need its own permission layer.
+- **Session expiry** — tokens refresh automatically. If the refresh token expires, the user is prompted to log in again.
+- **Admin tools are hidden** — the AI agent only sees the 9 delegated tools. It cannot access admin-level tools like `okta_users`, `iga_campaigns`, or `iga_risk_assessment`.
+
+### Example: connecting Claude as the AI agent
+
+If you're using Claude (or another LLM) as the agent backend with an MCP client library:
+
+```typescript
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+
+// The MCP client connects to your delegated-mode server
+// The session cookie from the user's browser must be forwarded
+const transport = new StreamableHTTPClientTransport(
+  new URL('http://localhost:3000/mcp'),
+  {
+    // Forward the user's session cookie from the browser request
+    headers: { Cookie: `mcp_session=${userSessionCookie}` },
+  },
+);
+
+const client = new Client({ name: 'my-agent', version: '1.0.0' });
+await client.connect(transport);
+
+// Now call tools — they execute as the authenticated user
+const myAccess = await client.callTool('iga_my_access', {});
+```
+
+### Okta app setup for delegated mode
+
+1. Go to **Okta Admin Console** → **Applications** → **Create App Integration**
+2. Select **OIDC - OpenID Connect** → **Single-Page Application** (or Native)
+3. Set **Sign-in redirect URI** to your `OKTA_DELEGATED_REDIRECT_URI` (e.g., `http://localhost:3000/auth/callback`)
+4. Set **Sign-out redirect URI** if needed
+5. Under **General Settings**, ensure **Authorization Code** grant type is enabled (with PKCE — this is default for SPA apps)
+6. No client secret is needed (PKCE replaces it)
+7. Under **Assignments**, assign the users or groups who should have access
+8. Copy the **Client ID** and use it as `OKTA_DELEGATED_CLIENT_ID`
+
 ## Tools
 
 ### Delegated End-User Tools (delegated mode only)
@@ -281,13 +378,25 @@ src/
 
 ## Security
 
+### All modes
 - **No credentials in code** — all auth is via environment variables
-- **Confirmation tokens** — write/destructive operations require HMAC-SHA256 signed, single-use tokens with 5-minute expiry
-- **Audit logging** — all tool invocations logged to stderr; all mutations logged to SQLite with Okta request IDs
-- **Sensitive field redaction** — fields named `password`, `secret`, `token`, `apikey`, `credentials`, `privatekey`, or `clientSecret` are replaced with `[REDACTED]` in logs
 - **Rate limit awareness** — proactively backs off when Okta rate limit headers show remaining capacity below threshold
 - **Concurrency control** — configurable semaphore limits parallel API calls (default: 3)
 - **Deployment mode gating** — tools and actions are filtered at registration time so the LLM never sees unavailable operations
+
+### Admin modes (read-only / governance-admin / full-admin)
+- **Confirmation tokens** — write/destructive operations require HMAC-SHA256 signed, single-use tokens with 5-minute expiry
+- **Audit logging** — all tool invocations logged to stderr; all mutations logged to SQLite with Okta request IDs
+- **Sensitive field redaction** — fields named `password`, `secret`, `token`, `apikey`, `credentials`, `privatekey`, or `clientSecret` are replaced with `[REDACTED]` in logs
+- **Response caching** — LRU cache reduces redundant API calls
+
+### Delegated mode
+- **OAuth2 PKCE** — Authorization Code flow with Proof Key for Code Exchange; no client secret stored on the server
+- **Signed session cookies** — session IDs are HMAC-signed to prevent tampering; cookies are `HttpOnly` and `SameSite=Lax`
+- **No cross-user data** — cache is skipped for all delegated API calls; each request uses only the authenticated user's token
+- **User identity auto-injected** — tools cannot be tricked into querying other users; `userId` comes from the session, not from parameters
+- **Okta-enforced permissions** — the server does not maintain its own permission model; Okta returns 403 if the user lacks access
+- **Session lifecycle** — tokens refresh automatically; idle sessions expire after 24 hours; expired pending auth flows are cleaned up every 5 minutes
 
 ## Development
 
